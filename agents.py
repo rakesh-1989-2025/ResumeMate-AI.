@@ -1,12 +1,18 @@
 import json
-import os
+import logging
 import re
+import time
 from typing import TypedDict
 
 import requests
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, StateGraph
+
+from config import AppConfig
+from logging_config import log_event
+
+logger = logging.getLogger("resumemate.agents")
 
 AGENT_LABELS = {
     "company": "Company research & optimization",
@@ -95,11 +101,18 @@ Return the complete updated resume in the required JSON.""",
 
 
 def build_chat_model(api_key, model_name="gemini-2.5-flash"):
+    api_key = (api_key or "").strip()
+    if not api_key:
+        raise ValueError("A Gemini API key is required.")
+    model_name = (model_name or "").strip()
+    if not model_name:
+        raise ValueError("A Gemini model name is required.")
     return ChatGoogleGenerativeAI(
         google_api_key=api_key,
         model=model_name,
         temperature=0.2,
         max_retries=2,
+        timeout=60,
     )
 
 
@@ -142,8 +155,16 @@ def route_request(model, request, company, job_description):
     return _fallback_route(request, company, job_description)
 
 
+def _tavily_timeout():
+    return AppConfig.from_env().tavily_timeout_seconds
+
+
+def _resume_character_limit():
+    return AppConfig.from_env().max_resume_chars
+
+
 def research_company(company):
-    api_key = os.getenv("TAVILY_API_KEY")
+    api_key = AppConfig.from_env().tavily_api_key.get_secret_value()
     if not api_key or not company.strip():
         return "No verified web research is available. Do not claim current company facts.", []
 
@@ -155,7 +176,7 @@ def research_company(company):
             "search_depth": "basic",
             "max_results": 4,
         },
-        timeout=15,
+        timeout=_tavily_timeout(),
     )
     response.raise_for_status()
     payload = response.json()
@@ -223,6 +244,17 @@ def _format_history(history):
         "{}: {}".format(item.get("role", "user"), item.get("content", ""))
         for item in recent_history
     ) or "No earlier conversation."
+
+
+def _validate_text(name, value, maximum, allow_empty=False):
+    if not isinstance(value, str):
+        raise ValueError("{} must be text.".format(name))
+    value = value.strip()
+    if not value and not allow_empty:
+        raise ValueError("{} cannot be empty.".format(name))
+    if len(value) > maximum:
+        raise ValueError("{} exceeds the configured character limit.".format(name))
+    return value
 
 
 def _build_resume_graph(model):
@@ -299,24 +331,62 @@ def optimize_resume(
     job_description="",
     company_context="",
     history=None,
+    request_id=None,
 ):
+    request = _validate_text("Request", request, 20_000)
+    resume_text = _validate_text("Resume", resume_text, _resume_character_limit())
+    company = _validate_text("Company", company, 500, allow_empty=True)
+    job_description = _validate_text(
+        "Job description", job_description, 50_000, allow_empty=True
+    )
+    company_context = _validate_text(
+        "Company research", company_context, 20_000, allow_empty=True
+    )
     workflow = _build_resume_graph(model)
-    result = workflow.invoke(
-        {
-            "request": request,
-            "resume_text": resume_text,
-            "current_resume": resume_text,
-            "company": company,
-            "job_description": job_description,
-            "company_context": company_context,
-            "history_text": _format_history(history),
-            "selected_agents": [],
-            "current_index": 0,
-            "handoff": "",
-            "summaries": [],
-            "rationales": [],
-        },
-        config={"recursion_limit": len(AGENT_LABELS) + 2},
+    started_at = time.monotonic()
+    log_event(
+        logger,
+        logging.INFO,
+        "agent.workflow.started",
+        request_id=request_id,
+    )
+    try:
+        result = workflow.invoke(
+            {
+                "request": request,
+                "resume_text": resume_text,
+                "current_resume": resume_text,
+                "company": company,
+                "job_description": job_description,
+                "company_context": company_context,
+                "history_text": _format_history(history),
+                "selected_agents": [],
+                "current_index": 0,
+                "handoff": "",
+                "summaries": [],
+                "rationales": [],
+            },
+            config={"recursion_limit": len(AGENT_LABELS) + 2},
+        )
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "agent.workflow.failed",
+            request_id=request_id,
+            outcome="error",
+            duration_ms=int((time.monotonic() - started_at) * 1000),
+            error_type=type(exc).__name__,
+        )
+        raise
+    log_event(
+        logger,
+        logging.INFO,
+        "agent.workflow.completed",
+        request_id=request_id,
+        outcome="success",
+        duration_ms=int((time.monotonic() - started_at) * 1000),
+        agent_names=result["selected_agents"],
     )
 
     return {

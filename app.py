@@ -1,9 +1,12 @@
-import os
+import logging
+import sqlite3
+import time
 import uuid
 
 import streamlit as st
 from dotenv import load_dotenv
 from google.api_core.exceptions import GoogleAPIError
+from pydantic import ValidationError
 from requests import RequestException
 
 from agents import (
@@ -14,14 +17,26 @@ from agents import (
 )
 from resume_parser import extract_resume_text
 from storage import ResumeStore
+from config import AppConfig
+from logging_config import configure_logging, log_event
 
 load_dotenv()
+try:
+    app_config = AppConfig.from_env()
+except ValidationError:
+    app_config = None
 
 st.set_page_config(
     page_title="Resume Copilot",
     page_icon="✨",
     layout="wide",
 )
+
+if app_config is None:
+    st.error("Application configuration is invalid. Review the environment settings.")
+    st.stop()
+logger = configure_logging(app_config)
+log_event(logger, logging.INFO, "application.started")
 
 st.markdown(
     """
@@ -130,6 +145,7 @@ def start_new_chat(store):
             "Resume carried into a new conversation",
         )
         st.session_state.current_version = version
+    log_event(logger, logging.INFO, "conversation.started", outcome="success")
     refresh_versions(store)
     st.rerun()
 
@@ -152,6 +168,12 @@ def render_version_controls():
     )
     selected = next(item for item in versions if item["version"] == selected_version)
     if selected_version != st.session_state.current_version:
+        log_event(
+            logger,
+            logging.INFO,
+            "resume.version.selected",
+            version=selected_version,
+        )
         st.session_state.current_version = selected_version
         st.session_state.resume_text = selected["resume_text"]
         st.rerun()
@@ -161,19 +183,35 @@ def render_version_controls():
     with col1:
         if st.button("← Undo", disabled=current_index == 0, use_container_width=True):
             previous = versions[current_index - 1]
+            log_event(
+                logger, logging.INFO, "resume.version.undo", version=previous["version"]
+            )
             st.session_state.current_version = previous["version"]
             st.session_state.resume_text = previous["resume_text"]
             st.rerun()
     with col2:
         if st.button("Redo →", disabled=current_index == len(version_ids) - 1, use_container_width=True):
             following = versions[current_index + 1]
+            log_event(
+                logger, logging.INFO, "resume.version.redo", version=following["version"]
+            )
             st.session_state.current_version = following["version"]
             st.session_state.resume_text = following["resume_text"]
             st.rerun()
 
 
 initialize_state()
-store = get_store()
+try:
+    store = get_store()
+except (RuntimeError, OSError, sqlite3.Error) as exc:
+    log_event(
+        logger,
+        logging.ERROR,
+        "storage.initialization.failed",
+        error_type=type(exc).__name__,
+    )
+    st.error("Storage is unavailable. Review the server storage configuration.")
+    st.stop()
 refresh_versions(store)
 
 hero_title, hero_badge = st.columns([1, 0.25], vertical_alignment="center")
@@ -197,24 +235,14 @@ with st.sidebar:
 
     st.divider()
     st.markdown("**Gemini connection**")
-    environment_api_key = os.getenv("GOOGLE_API_KEY", "").strip()
-    entered_api_key = st.text_input(
-        "Gemini API key",
-        type="password",
-        help="Get a key from Google AI Studio. Sidebar keys are used only for this session.",
-    ).strip()
-    gemini_api_key = entered_api_key or environment_api_key
+    gemini_api_key = app_config.google_api_key.get_secret_value().strip()
     if gemini_api_key:
-        st.caption(
-            "Using the key entered in this sidebar."
-            if entered_api_key
-            else "Using GOOGLE_API_KEY from the environment or .env file."
-        )
+        st.caption("Gemini credential loaded from the server environment.")
     else:
-        st.caption("Add a Gemini API key to send messages.")
+        st.caption("Set GOOGLE_API_KEY in the server environment to enable AI requests.")
     gemini_model = st.text_input(
         "Gemini model",
-        value=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        value=app_config.gemini_model,
         help="Change this to another Gemini model available to your API key.",
     ).strip()
 
@@ -225,7 +253,12 @@ with st.sidebar:
     )
     if st.button("Load resume", disabled=uploaded_file is None, use_container_width=True):
         try:
-            extracted = extract_resume_text(uploaded_file.name, uploaded_file.getvalue())
+            uploaded_content = uploaded_file.getvalue()
+            extracted = extract_resume_text(
+                uploaded_file.name,
+                uploaded_content,
+                uploaded_file.type,
+            )
             version = store.add_version(
                 st.session_state.session_id,
                 extracted,
@@ -236,8 +269,24 @@ with st.sidebar:
             st.session_state.current_version = version
             st.session_state.last_result = None
             refresh_versions(store)
+            log_event(
+                logger,
+                logging.INFO,
+                "resume.uploaded",
+                outcome="success",
+                resume_chars=len(extracted),
+                file_size_bytes=len(uploaded_content),
+                content_type=uploaded_file.type,
+            )
             st.success("Resume loaded.")
         except (ValueError, RuntimeError) as exc:
+            log_event(
+                logger,
+                logging.WARNING,
+                "resume.upload.failed",
+                outcome="rejected",
+                error_type=type(exc).__name__,
+            )
             st.error(str(exc))
 
     st.divider()
@@ -320,8 +369,17 @@ with left:
     user_message = queued_prompt or typed_message
     if user_message:
         if not gemini_api_key:
-            st.error("Enter a Gemini API key in the sidebar or set GOOGLE_API_KEY in your environment.")
+            st.error("AI requests are unavailable. Configure GOOGLE_API_KEY on the server.")
         else:
+            request_id = str(uuid.uuid4())
+            started_at = time.monotonic()
+            log_event(
+                logger,
+                logging.INFO,
+                "resume.optimization.started",
+                request_id=request_id,
+                model_provider="google-gemini",
+            )
             st.session_state.messages.append({"role": "user", "content": user_message})
             store.add_message(st.session_state.session_id, "user", user_message)
             with st.chat_message("user"):
@@ -344,6 +402,7 @@ with left:
                             job_description=job_description,
                             company_context=company_context,
                             history=st.session_state.messages[:-1],
+                            request_id=request_id,
                         )
 
                     agent_names = [AGENT_LABELS[key] for key in result["agents"]]
@@ -373,14 +432,39 @@ with left:
                 st.session_state.messages.append(assistant_message)
                 store.add_message(st.session_state.session_id, "assistant", summary)
                 refresh_versions(store)
+                log_event(
+                    logger,
+                    logging.INFO,
+                    "resume.optimization.completed",
+                    request_id=request_id,
+                    outcome="success",
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                    agent_names=result["agents"],
+                    version=next_version,
+                )
                 st.rerun()
             except GoogleAPIError as exc:
-                st.error(
-                    "Gemini API request failed. Check your Google AI API key, API access, and model name: "
-                    "{}".format(exc)
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "resume.optimization.failed",
+                    request_id=request_id,
+                    outcome="error",
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                    error_type=type(exc).__name__,
                 )
+                st.error("The AI provider could not complete the request. Check server configuration and retry.")
             except (RequestException, ValueError, RuntimeError, OSError) as exc:
-                st.error("The request could not be completed: {}".format(exc))
+                log_event(
+                    logger,
+                    logging.ERROR,
+                    "resume.optimization.failed",
+                    request_id=request_id,
+                    outcome="error",
+                    duration_ms=int((time.monotonic() - started_at) * 1000),
+                    error_type=type(exc).__name__,
+                )
+                st.error("The request could not be completed. Review the inputs and retry.")
 
 with right:
     preview_header, download_col = st.columns([1, 0.35], vertical_alignment="center")

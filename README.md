@@ -14,7 +14,7 @@ A Streamlit conversational resume editor built with LangGraph, LangChain, and Ge
    ```
 
 3. Get a Gemini API key from [Google AI Studio](https://aistudio.google.com/app/apikey).
-4. Set `GOOGLE_API_KEY` in `.env`, or enter the key in the app sidebar. Sidebar-entered keys are held only in Streamlit session state.
+4. Set `GOOGLE_API_KEY` in `.env` or the server environment. Credentials are never requested in the UI.
 5. Start the app:
 
    ```powershell
@@ -48,6 +48,32 @@ The router chooses one or more agent IDs (`company`, `job`, `translation`, `sect
 - Company search sends the company query to Tavily only when an API key is configured. Search results are included as linked sources.
 - Keep `.env`, Firebase credentials, and database files out of source control. The supplied `.gitignore` excludes the usual local secret and database paths.
 - Do not use this prototype as an automated hiring decision system. Review every edit for accuracy, voice, and fit before using it.
+
+## Production safeguards
+
+- API keys and service credentials are loaded from environment variables or Streamlit session state; they are not persisted to the SQLite database.
+- Uploads are capped by `MAX_UPLOAD_BYTES` (10 MB by default), while extracted resume text is capped by `MAX_RESUME_CHARS` (100,000 characters by default).
+- SQLite uses WAL mode, busy timeouts, indexes, and parameterized queries for concurrent, reliable local use.
+- LLM requests enforce timeouts and structured JSON responses. Specialist agents may only return complete resume text, a change summary, and a rationale.
+- Gemini credentials are read from `GOOGLE_API_KEY` in the environment or `.env`; there is no API-key input in the UI.
+- Application events are written as rotating JSON Lines to `logs/resumemate.jsonl` by default. Logs include event names, outcomes, timings, and error types, but deliberately exclude resume text, prompts, model output, and credentials.
+- `FIREBASE_SERVICE_ACCOUNT_PATH` can provide Firestore-backed storage for deployments that require managed persistence.
+- Set `LOG_LEVEL` and the `LOG_FILE_*` variables to control local application logging. For multi-process production deployments, send JSON logs to stdout and use the platform log collector rather than sharing a rotating file between containers. Keep provider credentials outside source control and rotate them regularly.
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `GOOGLE_API_KEY` | unset | Gemini provider credential |
+| `GEMINI_MODEL` | `gemini-2.5-flash` | Gemini model used for routing and editing |
+| `TAVILY_API_KEY` | unset | Enables verified company web research |
+| `TAVILY_TIMEOUT_SECONDS` | `15` | Tavily request timeout |
+| `MAX_UPLOAD_BYTES` | `10485760` | Maximum uploaded file size |
+| `MAX_RESUME_CHARS` | `100000` | Maximum extracted resume size |
+| `RESUME_DB_PATH` | `data/resume_optimizer.db` | Local SQLite database path |
+| `FIREBASE_SERVICE_ACCOUNT_PATH` | unset | Enables Firestore persistence |
+| `LOG_LEVEL` | `INFO` | Python logging level |
+| `LOG_FILE_PATH` | `logs/resumemate.jsonl` | Local rotating JSON log file |
+| `LOG_FILE_MAX_BYTES` | `5242880` | Maximum size of each log file |
+| `LOG_FILE_BACKUP_COUNT` | `5` | Rotated log files to retain |
 
 ## Responsible Use of AI
 

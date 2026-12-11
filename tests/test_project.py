@@ -1,9 +1,16 @@
 import os
+import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from io import BytesIO
+from logging import INFO
 from unittest.mock import patch
 
 from agents import build_chat_model, optimize_resume
+from config import AppConfig
+from logging_config import close_logging, configure_logging, log_event
+from docx import Document
 from resume_parser import extract_resume_text
 from storage import ResumeStore
 
@@ -81,6 +88,102 @@ class ResumeParserTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "empty"):
             extract_resume_text("resume.txt", b"")
 
+    def test_rejects_oversized_text_file(self):
+        with patch.dict(os.environ, {"MAX_RESUME_CHARS": "5"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "character limit"):
+                extract_resume_text("resume.txt", b"Jane Doe Engineer")
+
+    def test_rejects_mismatched_mime_type(self):
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            extract_resume_text("resume.txt", b"Jane Doe", "application/pdf")
+
+    def test_rejects_file_over_upload_limit(self):
+        with patch.dict(os.environ, {"MAX_UPLOAD_BYTES": "4"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "size limit"):
+                extract_resume_text("resume.txt", b"Jane Doe")
+
+    def test_extracts_docx_and_checks_archive_signature(self):
+        document = Document()
+        document.add_paragraph("Jane Doe - Engineer")
+        content = BytesIO()
+        document.save(content)
+
+        result = extract_resume_text(
+            "resume.docx",
+            content.getvalue(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+        self.assertIn("Jane Doe - Engineer", result)
+
+        with self.assertRaisesRegex(RuntimeError, "Could not read"):
+            extract_resume_text(
+                "resume.docx",
+                b"not a zip archive",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
+
+
+class ConfigurationAndLoggingTests(unittest.TestCase):
+    def test_rejects_invalid_size_configuration(self):
+        with patch.dict(os.environ, {"MAX_UPLOAD_BYTES": "0"}, clear=True):
+            with self.assertRaises(ValueError):
+                AppConfig.from_env()
+
+    def test_writes_redacted_json_events_to_rotating_log_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = os.path.join(directory, "app.jsonl")
+            logger = configure_logging(
+                AppConfig(log_file_path=log_path, log_level="DEBUG"),
+                include_console=False,
+            )
+            try:
+                log_event(
+                    logger,
+                    INFO,
+                    "resume.optimization.completed",
+                    outcome="success",
+                    resume_chars=120,
+                    item_count=2,
+                    agent_names=["job", "section"],
+                    secret_text="must not be logged",
+                )
+                logger.info("api_key=example-secret")
+            finally:
+                close_logging()
+
+            with open(log_path, encoding="utf-8") as log_file:
+                entries = [json.loads(line) for line in log_file]
+            self.assertEqual(entries[0]["event"], "resume.optimization.completed")
+            self.assertEqual(entries[0]["item_count"], 2)
+            self.assertEqual(entries[0]["agent_names"], ["job", "section"])
+            self.assertNotIn("must not be logged", json.dumps(entries))
+            self.assertNotIn("example-secret", json.dumps(entries))
+
+    def test_rotates_log_file_at_configured_size(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = os.path.join(directory, "app.jsonl")
+            logger = configure_logging(
+                AppConfig(
+                    log_file_path=log_path,
+                    log_file_max_bytes=200,
+                    log_file_backup_count=2,
+                ),
+                include_console=False,
+            )
+            try:
+                for index in range(6):
+                    log_event(
+                        logger,
+                        INFO,
+                        "storage.operation.completed",
+                        request_id="request-{}".format(index),
+                        outcome="success",
+                    )
+            finally:
+                close_logging()
+
+            self.assertTrue(os.path.isfile(log_path + ".1"))
+
 
 class ResumeStoreTests(unittest.TestCase):
     def test_persists_messages_and_resume_versions(self):
@@ -106,6 +209,44 @@ class ResumeStoreTests(unittest.TestCase):
                     store.get_messages("session-1")[0]["content"],
                     "Improve my summary",
                 )
+
+    def test_deletes_a_session_and_validates_roles(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = os.path.join(directory, "resume.db")
+            with patch.dict(
+                os.environ,
+                {"RESUME_DB_PATH": database_path},
+                clear=True,
+            ):
+                store = ResumeStore()
+                store.add_version("session-1", "Original resume", "Original")
+                store.add_message("session-1", "user", "Improve my summary")
+                with self.assertRaisesRegex(ValueError, "role"):
+                    store.add_message("session-1", "tool", "Not allowed")
+                store.delete_session("session-1")
+                self.assertEqual(store.list_versions("session-1"), [])
+                self.assertEqual(store.get_messages("session-1"), [])
+
+    def test_allocates_versions_without_collisions_under_concurrent_writes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            database_path = os.path.join(directory, "resume.db")
+            with patch.dict(
+                os.environ,
+                {"RESUME_DB_PATH": database_path},
+                clear=True,
+            ):
+                store = ResumeStore()
+                with ThreadPoolExecutor(max_workers=8) as executor:
+                    versions = list(
+                        executor.map(
+                            lambda index: store.add_version(
+                                "session-concurrent", "Resume {}".format(index), "Update"
+                            ),
+                            range(16),
+                        )
+                    )
+
+                self.assertEqual(sorted(versions), list(range(1, 17)))
 
 
 if __name__ == "__main__":
