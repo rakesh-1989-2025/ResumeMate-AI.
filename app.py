@@ -407,6 +407,14 @@ with left:
 
                     agent_names = [AGENT_LABELS[key] for key in result["agents"]]
                     summary = result["summary"]
+                    if "match_score" in result:
+                        summary += "\n\n**Heuristic match score:** {} / 100".format(
+                            result["match_score"]
+                        )
+                    if result.get("skill_gaps"):
+                        summary += "\n\n**Skill gaps:** " + ", ".join(
+                            result["skill_gaps"]
+                        )
                     if sources:
                         summary += "\n\n**Company research sources:** " + " · ".join(
                             "[{}]({})".format(source["title"], source["url"])
@@ -506,6 +514,17 @@ with right:
     if st.session_state.last_result:
         with st.expander("Latest update details", expanded=True):
             st.markdown(st.session_state.last_result["summary"])
+            if "match_score" in st.session_state.last_result:
+                st.markdown(
+                    "**Heuristic match score:** {} / 100".format(
+                        st.session_state.last_result["match_score"]
+                    )
+                )
+            if st.session_state.last_result.get("skill_gaps"):
+                st.markdown(
+                    "**Skill gaps:** "
+                    + ", ".join(st.session_state.last_result["skill_gaps"])
+                )
             st.markdown(st.session_state.last_result["rationale"])
             st.caption("Agent notes summarize edits; they are not hidden chain-of-thought.")
 

@@ -25,7 +25,7 @@ The default model is `gemini-2.5-flash`. Change it in the sidebar or set `GEMINI
 
 ## Features
 
-- **Multi-agent orchestration:** A LangGraph state graph routes the request to company, job, translation, and section specialist nodes. Specialists run in sequence when a request spans multiple tasks, each receiving the previous agent's updated resume and handoff.
+- **Multi-agent orchestration:** A LangGraph state graph routes the request to company, job, translation, and section specialist nodes in separate modules: `company_agent.py`, `job_agent.py`, `translation_agent.py`, and `section_agent.py`. Specialists run in sequence when a request spans multiple tasks, each receiving the previous agent's updated resume and handoff.
 - **Conversation router:** Uses Gemini to choose one or more specialists. A deterministic keyword fallback is used if the router response is malformed.
 - **Company research & optimization:** Can fetch search results through Tavily when `TAVILY_API_KEY` is configured. Sources are linked in the chat. Without Tavily, the system is instructed not to claim current, verified company research.
 - **Job-description matching:** Incorporates the job description supplied in the sidebar, identifies fit and gaps, and emphasizes relevant existing experience.

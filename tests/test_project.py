@@ -8,6 +8,10 @@ from logging import INFO
 from unittest.mock import patch
 
 from agents import build_chat_model, optimize_resume
+from company_agent import CompanyResearchAgent
+from job_agent import JobDescriptionMatchingAgent
+from section_agent import SectionEnhancementAgent
+from translation_agent import TranslationLocalizationAgent
 from config import AppConfig
 from logging_config import close_logging, configure_logging, log_event
 from docx import Document
@@ -31,6 +35,20 @@ class FakeModel:
 
 
 class AgentTests(unittest.TestCase):
+    def test_defines_four_named_specialist_agents(self):
+        specialists = [
+            CompanyResearchAgent,
+            JobDescriptionMatchingAgent,
+            TranslationLocalizationAgent,
+            SectionEnhancementAgent,
+        ]
+        self.assertEqual(
+            [specialist.key for specialist in specialists],
+            ["company", "job", "translation", "section"],
+        )
+        self.assertTrue(all(specialist.label for specialist in specialists))
+        self.assertTrue(all(specialist.instructions for specialist in specialists))
+
     def test_builds_gemini_chat_model(self):
         model = build_chat_model("test-api-key", "gemini-2.5-flash")
         self.assertEqual(model.model.rsplit("/", 1)[-1], "gemini-2.5-flash")
@@ -77,6 +95,27 @@ class AgentTests(unittest.TestCase):
         next_agent_prompt = "\n".join(message.content for message in model.prompts[2])
         self.assertIn("Company-tailored resume", next_agent_prompt)
         self.assertIn("Job description matching", result["summary"])
+
+    def test_job_agent_returns_heuristic_score_and_skill_gaps(self):
+        model = FakeModel(
+            [
+                '{"agents": ["job"]}',
+                '{"updated_resume": "Matched resume", "summary": "Highlighted Python experience.", '
+                '"rationale": "Used evidence supported by the resume.", '
+                '"match_score": 72, "skill_gaps": ["Kubernetes", "AWS"]}',
+            ]
+        )
+
+        result = optimize_resume(
+            model=model,
+            request="Match this resume to the job and list gaps",
+            resume_text="Python engineer",
+            job_description="Requires Python, Kubernetes, and AWS",
+        )
+
+        self.assertEqual(result["agents"], ["job"])
+        self.assertEqual(result["match_score"], 72)
+        self.assertEqual(result["skill_gaps"], ["Kubernetes", "AWS"])
 
 
 class ResumeParserTests(unittest.TestCase):
